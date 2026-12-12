@@ -38,7 +38,7 @@
   </ItemGroup>
 
   <ItemGroup Condition="Exists('..\..\..\ApeFree.ApeRpc\ApeFree.ApeRpc.BytesIO\ApeFree.ApeRpc.BytesIO.csproj')">
-    <ProjectReference Include="..\..\..\ApeFree.ApeRpc\ApeFree.ApeRpc.BytesIO\ApeFree.ApeRpc.BytesIO.csproj" />
+    <PackageReference Include="ApeFree.ApeRpc.BytesIO" Version="0.0.4-alpha61104" />
   </ItemGroup>
 
   <ItemGroup Condition="!Exists('..\..\..\ApeFree.ApeRpc\ApeFree.ApeRpc.BytesIO\ApeFree.ApeRpc.BytesIO.csproj')">
@@ -46,8 +46,8 @@
   </ItemGroup>
 
   <ItemGroup Condition="Exists('..\..\..\ApeFree.MixP2P\src\ApeFree.MixP2P.BytesIO\ApeFree.MixP2P.BytesIO.csproj')">
-    <ProjectReference Include="..\..\..\ApeFree.MixP2P\src\ApeFree.MixP2P\ApeFree.MixP2P.csproj" />
-    <ProjectReference Include="..\..\..\ApeFree.MixP2P\src\ApeFree.MixP2P.BytesIO\ApeFree.MixP2P.BytesIO.csproj" />
+    <PackageReference Include="ApeFree.MixP2P" Version="1.1.0.61213" />
+    <PackageReference Include="ApeFree.MixP2P.BytesIO" Version="1.1.0.61213" />
   </ItemGroup>
 
   <ItemGroup Condition="!Exists('..\..\..\ApeFree.MixP2P\src\ApeFree.MixP2P.BytesIO\ApeFree.MixP2P.BytesIO.csproj')">
