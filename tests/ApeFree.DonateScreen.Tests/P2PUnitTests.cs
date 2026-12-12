@@ -1,4 +1,9 @@
-using ApeFree.DonateScreen.P2P;
+using ApeFree.ApeRpc.BytesIO;
+using ApeFree.DonateScreen.Contracts;
+using ApeFree.DonateScreen.Master;
+using ApeFree.DonateScreen.Slave;
+using ApeFree.MixP2P.BytesIO;
+using ApeFree.MixP2P.Options;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 using System;
 using System.IO;
@@ -9,76 +14,127 @@ namespace ApeFree.DonateScreen.Tests
     public class P2PUnitTests
     {
         [TestMethod]
-        public void TestP2PAddressHelper_ToMultiaddr()
+        public void DeviceIdentity_PrefixScoping_ShouldIsolateDonateScreenTopics()
         {
-            Assert.AreEqual("/ip4/127.0.0.1/tcp/9832", P2PAddressHelper.ToMultiaddr("127.0.0.1:9832"));
-            Assert.AreEqual("/ip4/192.168.1.100/tcp/9832", P2PAddressHelper.ToMultiaddr("192.168.1.100"));
-            Assert.AreEqual("/dns4/relay.apefree.org/tcp/9832", P2PAddressHelper.ToMultiaddr("relay.apefree.org:9832"));
-            Assert.AreEqual("/ip4/127.0.0.1/tcp/9832/p2p/QmTestPeerId", P2PAddressHelper.ToMultiaddr("127.0.0.1:9832/p2p/QmTestPeerId"));
-            Assert.AreEqual("/ip4/127.0.0.1/tcp/9832/p2p/12D3KooWTest", P2PAddressHelper.ToMultiaddr("127.0.0.1:9832", "12D3KooWTest"));
+            Assert.AreEqual("ds", DeviceIdentityHelper.ProductPrefixes.DonateScreen);
+
+            string scoped = DeviceIdentityHelper.FormatScopedTerminalId(
+                DeviceIdentityHelper.ProductPrefixes.DonateScreen,
+                "screen-node-01");
+            Assert.AreEqual("ds.screen-node-01", scoped);
+
+            string stripped = DeviceIdentityHelper.StripProductPrefix(
+                DeviceIdentityHelper.ProductPrefixes.DonateScreen,
+                scoped);
+            Assert.AreEqual("screen-node-01", stripped);
+
+            string foreign = DeviceIdentityHelper.StripProductPrefix(
+                DeviceIdentityHelper.ProductPrefixes.DonateScreen,
+                "dp.screen-node-01");
+            Assert.AreEqual("dp.screen-node-01", foreign);
         }
 
         [TestMethod]
-        public void TestP2PAddressHelper_BuildRelayAddress()
+        public void DeviceIdentity_Persistence_ShouldPreservePasswordlessMode()
         {
-            var addr = P2PAddressHelper.BuildRelayAddress("127.0.0.1:9832", "12D3KooWTargetPeer");
-            Assert.AreEqual("/ip4/127.0.0.1/tcp/9832/p2p-circuit/p2p/12D3KooWTargetPeer", addr);
+            string tempFile = Path.Combine(Path.GetTempPath(), $"ds-id-{Guid.NewGuid():N}.json");
+            try
+            {
+                var saved = new DeviceIdentityRecord
+                {
+                    DeviceId = "scr-dev-1234",
+                    AccessCode = string.Empty
+                };
+                DeviceIdentityHelper.Save("DonateScreen", saved, tempFile);
+
+                var loaded = DeviceIdentityHelper.LoadOrCreate("DonateScreen", tempFile);
+                Assert.AreEqual("scr-dev-1234", loaded.DeviceId);
+                Assert.AreEqual(string.Empty, loaded.AccessCode);
+            }
+            finally
+            {
+                if (File.Exists(tempFile))
+                {
+                    File.Delete(tempFile);
+                }
+            }
         }
 
         [TestMethod]
-        public void TestP2PAddressHelper_SeedAndPeerId()
+        public void MixP2PByteRpcDefaults_CreateOptions_ShouldEnforceLosslessQueueAnd64MbLimit()
         {
-            var seedBytes = P2PAddressHelper.ParseSeed("TestSeedString123");
-            Assert.IsNotNull(seedBytes);
-            Assert.AreEqual(32, seedBytes.Length);
+            MixP2POptions secured = MixP2PByteRpcDefaults.CreateOptions(
+                mqttHost: "127.0.0.1",
+                mqttPort: 1883,
+                useTls: false,
+                mqttUsername: null,
+                mqttPassword: null,
+                accessCode: "sec-code-88",
+                dangerousAcceptAnyServerCertificate: false,
+                serverCertificateName: null,
+                stunServers: Array.Empty<string>(),
+                turnServers: null);
 
-            var peerId1 = P2PAddressHelper.GetPeerIdFromSeed("TestSeedString123");
-            var peerId2 = P2PAddressHelper.GetPeerIdFromSeed("TestSeedString123");
-            Assert.IsNotNull(peerId1);
-            Assert.AreEqual(peerId1, peerId2, "相同种子推导出的 PeerId 必须完全一致");
-            Assert.IsTrue(peerId1.StartsWith("12D3KooW"), "Libp2p PeerId 应符合标准前缀");
+            Assert.AreEqual(64 * 1024 * 1024, secured.MaxMessageSize);
+            Assert.IsTrue(secured.MaxPendingQueueBytes >= 64L * 1024 * 1024);
+            Assert.AreEqual(192 * 1024, secured.MaxMessageChunkSize);
+            Assert.AreEqual(4 * 1024 * 1024, secured.MaxBufferedAmount);
+            Assert.IsFalse(secured.DropOldestWhenQueueFull);
+            Assert.IsFalse(secured.EnableAutoReconnect);
+            Assert.AreEqual("sec-code-88", secured.Security.PreSharedKey);
+            Assert.IsTrue(secured.Security.RejectUnauthenticatedSignaling);
+            var unpacker = new BytesRpcUnpacker();
+            Assert.AreEqual(64 * 1024 * 1024, unpacker.MaxBufferSize);
+            Assert.AreEqual(BytesRpcProtocol.MaxPacketLength, unpacker.MaxBufferSize);
+
+            MixP2POptions passwordless = MixP2PByteRpcDefaults.CreateOptions(
+                mqttHost: "127.0.0.1",
+                mqttPort: 1883,
+                useTls: false,
+                mqttUsername: null,
+                mqttPassword: null,
+                accessCode: string.Empty,
+                dangerousAcceptAnyServerCertificate: false,
+                serverCertificateName: null,
+                stunServers: Array.Empty<string>(),
+                turnServers: null);
+
+            Assert.IsNull(passwordless.Security.PreSharedKey);
+            Assert.IsFalse(passwordless.Security.RejectUnauthenticatedSignaling);
         }
 
         [TestMethod]
-        public void TestP2PAddressHelper_ResolveServerMultiaddr()
+        public void MixP2PByteRpcDefaults_TryParseTurnServer_ShouldParseValidAndRejectInvalid()
         {
-            var resolved = P2PAddressHelper.ResolveServerMultiaddr("127.0.0.1:9832");
-            Assert.IsTrue(resolved.Contains("/p2p/"), "解析后的服务端地址必须包含 PeerId");
-            Assert.IsTrue(resolved.StartsWith("/ip4/127.0.0.1/tcp/9832/p2p/"));
+            Assert.IsTrue(MixP2PByteRpcDefaults.TryParseTurnServer(
+                "turn:turn.example.com:3478|alice|secret",
+                out TurnServerConfig? config));
+            Assert.IsNotNull(config);
+            Assert.AreEqual("turn:turn.example.com:3478", config.Uri);
+            Assert.AreEqual("alice", config.Username);
+            Assert.AreEqual("secret", config.Password);
+
+            Assert.IsFalse(MixP2PByteRpcDefaults.TryParseTurnServer(string.Empty, out _));
+            Assert.IsFalse(MixP2PByteRpcDefaults.TryParseTurnServer("   ", out _));
+            Assert.IsFalse(MixP2PByteRpcDefaults.TryParseTurnServer("|alice|secret", out _));
         }
 
         [TestMethod]
-        public void TestP2PRelayManager_HandshakePacket()
+        public void ScreenOptions_Defaults_ShouldInitializeMixP2PProperties()
         {
-            var packet = P2PRelayManager.CreateHandshakePacket("Slave", "12D3KooWSource", "12D3KooWTarget");
-            Assert.IsNotNull(packet);
-            Assert.IsTrue(packet.Length > 8);
+            var master = new ScreenMasterOptions();
+            Assert.IsFalse(master.UseP2P);
+            Assert.AreEqual(NetworkTransportMode.Listen, master.TransportMode);
+            Assert.IsFalse(string.IsNullOrWhiteSpace(master.MqttHost));
+            Assert.IsTrue(master.MqttPort > 0);
+            Assert.IsNotNull(master.TurnServers);
 
-            // 验证魔数 SCRN (0x53, 0x43, 0x52, 0x4E)
-            Assert.AreEqual(0x53, packet[0]);
-            Assert.AreEqual(0x43, packet[1]);
-            Assert.AreEqual(0x52, packet[2]);
-            Assert.AreEqual(0x4E, packet[3]);
-        }
-
-        [TestMethod]
-        public void TestMasterIdentityStorage()
-        {
-            var identity = MasterIdentityStorage.GetOrInitIdentity();
-            Assert.IsNotNull(identity);
-            Assert.IsFalse(string.IsNullOrWhiteSpace(identity.IdentitySeed));
-            Assert.IsFalse(string.IsNullOrWhiteSpace(identity.PeerId));
-
-            // 保存自定义种子并验证
-            string customSeed = "MyCustomApeFreeSecretSeed999";
-            var updated = MasterIdentityStorage.SaveIdentity(customSeed);
-            Assert.AreEqual(customSeed, updated.IdentitySeed);
-            Assert.AreEqual(P2PAddressHelper.GetPeerIdFromSeed(customSeed), updated.PeerId);
-
-            // 重新读取
-            var reloaded = MasterIdentityStorage.GetOrInitIdentity();
-            Assert.AreEqual(customSeed, reloaded.IdentitySeed);
-            Assert.AreEqual(updated.PeerId, reloaded.PeerId);
+            var slave = new ScreenSlaveOptions();
+            Assert.IsFalse(slave.UseP2P);
+            Assert.AreEqual(NetworkTransportMode.Connect, slave.TransportMode);
+            Assert.IsFalse(string.IsNullOrWhiteSpace(slave.MqttHost));
+            Assert.IsTrue(slave.MqttPort > 0);
+            Assert.IsNotNull(slave.TurnServers);
         }
     }
 }
