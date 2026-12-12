@@ -1,10 +1,10 @@
 using ApeFree.ApeRpc;
 using ApeFree.ApeRpc.BytesIO;
 using ApeFree.DonateScreen.Contracts;
-using ApeFree.DonateScreen.P2P;
 using ApeFree.DonateScreen.Slave;
+using ApeFree.MixP2P.BytesIO;
+using ApeFree.MixP2P.Core;
 using STTech.BytesIO.Core;
-using STTech.BytesIO.P2P;
 using STTech.BytesIO.Tcp;
 using System;
 using System.Collections.Concurrent;
@@ -16,24 +16,24 @@ namespace ApeFree.DonateScreen.Master
 {
     /// <summary>
     /// Master 主控端服务监听与控制节点。
-    /// 负责开启 TCP 监听或 P2P 中继等待受控端连入（反向模式），或主动向指定的受控端发起 TCP 连接（正向模式），
-    /// 管理连入的 Slave 客户端并提供动态服务代理。
+    /// 负责开启 TCP 监听等待受控端连入（反向模式）、主动向指定的受控端发起 TCP 连接（正向模式），
+    /// 或通过 MixP2P 输入设备号建立点对点连接，管理连入的 Slave 客户端并提供动态服务代理。
     /// </summary>
     public class ScreenMasterNode : IDisposable
     {
         private readonly ScreenMasterOptions _options;
         private readonly object _lock = new();
         private readonly ConcurrentDictionary<string, TcpClient> _outboundClients = new();
+        private readonly ConcurrentDictionary<MixP2PBytesClient, string> _p2pClients = new();
         private RpcTerminal? _terminal;
         private TcpServer? _tcpServer;
         private TcpClient? _tcpClient;
-        private BootstrapServer? _bootstrapServer;
-        private PeerClient? _p2pClient;
+        private MixP2PNode? _mixP2PNode;
+        private string? _activeMixP2PConfigSignature;
         private BytesRpcTerminalAddon? _addon;
         private MasterScreenService? _masterService;
         private readonly SlaveSessionManager _sessionManager = new();
         private CancellationTokenSource? _initialConnectCts;
-        private CancellationTokenSource? _p2pWatcherCts;
         private bool _isDisposed;
 
         /// <summary>
@@ -42,19 +42,16 @@ namespace ApeFree.DonateScreen.Master
         public SlaveSessionManager SessionManager => _sessionManager;
 
         /// <summary>
-        /// 是否正在运行（Listen 模式下为监听状态，Connect 模式下为客户端连接状态）
+        /// 是否正在运行（Listen 模式下为监听状态，Connect 模式下为客户端连接状态，MixP2P 模式下为信令节点运行状态）
         /// </summary>
         public bool IsRunning => (_tcpServer != null && _tcpServer.IsListening) ||
                                  (_tcpClient != null && _tcpClient.IsConnected) ||
-                                 (_bootstrapServer != null && _bootstrapServer.IsListening) ||
-                                 (_p2pClient != null && _p2pClient.IsConnected);
+                                 (_mixP2PNode != null && _mixP2PNode.IsRunning);
 
         /// <summary>
-        /// 获取当前 Master 本地节点的 PeerId
+        /// 获取当前 Master 本地节点的 MixP2P 设备号（不含产品前缀）
         /// </summary>
-        public string? LocalPeerId => _p2pClient?.LocalPeerId ??
-                                      _bootstrapServer?.LocalPeerId ??
-                                      P2PAddressHelper.GetPeerIdFromSeed(_options.IdentitySeed);
+        public string? LocalDeviceId { get; private set; }
 
         /// <summary>
         /// 配置参数
@@ -66,24 +63,32 @@ namespace ApeFree.DonateScreen.Master
             _options = options ?? throw new ArgumentNullException(nameof(options));
         }
 
-        /// <summary>
-        /// 启动 Master 节点（按配置选择开放本地监听、主动直连目标 Slave 或启动 P2P 去中心化连接）
-        /// </summary>
-        public async Task<bool> StartAsync()
+        private void EnsureTerminalInitialized()
         {
+            if (_terminal != null && _addon != null) return;
+
             lock (_lock)
             {
-                if (IsRunning) return true;
+                if (_terminal != null && _addon != null) return;
 
-                // 1. 初始化终端与 RPC 插件
                 _terminal = new RpcTerminal(new TerminalInfo { Name = _options.NodeName });
                 _addon = new BytesRpcTerminalAddon(_terminal);
 
-                // 2. 注册协同服务
-                _masterService = new MasterScreenService();
-                _masterService.SlaveRegistered += OnSlaveReportedRegistration;
+                if (_masterService == null)
+                {
+                    _masterService = new MasterScreenService();
+                    _masterService.SlaveRegistered += OnSlaveReportedRegistration;
+                }
                 _terminal.RegisterService(_masterService);
             }
+        }
+
+        /// <summary>
+        /// 启动 Master 节点（按配置选择开放本地 TCP 监听、主动 TCP 直连或 MixP2P 设备号连接）
+        /// </summary>
+        public async Task<bool> StartAsync()
+        {
+            EnsureTerminalInitialized();
 
             if (_options.UseP2P)
             {
@@ -99,107 +104,167 @@ namespace ApeFree.DonateScreen.Master
             }
         }
 
-        #region P2P 模式
+        #region MixP2P 设备号连接模式
+
+        private static string BuildMixP2PConfigSignature(ScreenMasterOptions opts)
+        {
+            var turnSig = opts.TurnServers == null
+                ? string.Empty
+                : string.Join(";", opts.TurnServers.Select(t => $"{t.Uri}|{t.Username}|{t.Password}"));
+            var stunSig = opts.StunServers == null
+                ? "<default>"
+                : string.Join(",", opts.StunServers);
+            return $"{opts.MqttHost}:{opts.MqttPort}|{opts.MqttUseTls}|{opts.MqttUsername}|{opts.MqttDangerousAcceptAnyServerCertificate}|{opts.AccessCode ?? string.Empty}|{stunSig}|{turnSig}";
+        }
+
+        private async Task EnsureMixP2PNodeAsync(ScreenMasterOptions networkOptions, CancellationToken cancellationToken = default)
+        {
+            EnsureTerminalInitialized();
+            var desiredSig = BuildMixP2PConfigSignature(networkOptions);
+
+            if (_mixP2PNode != null && _mixP2PNode.IsRunning && string.Equals(_activeMixP2PConfigSignature, desiredSig, StringComparison.Ordinal))
+            {
+                return;
+            }
+
+            if (_mixP2PNode != null)
+            {
+                if (!_p2pClients.IsEmpty && !string.Equals(_activeMixP2PConfigSignature, desiredSig, StringComparison.Ordinal))
+                {
+                    foreach (var active in _p2pClients.Keys.ToArray())
+                    {
+                        try { await active.DisconnectAsync().ConfigureAwait(false); } catch { }
+                        try { active.Dispose(); } catch { }
+                    }
+                    _p2pClients.Clear();
+                }
+
+                try { await _mixP2PNode.StopAsync().ConfigureAwait(false); } catch { }
+                _mixP2PNode.Dispose();
+                _mixP2PNode = null;
+            }
+
+            var rawLocalId = string.IsNullOrWhiteSpace(networkOptions.DeviceId)
+                ? $"M_{DeviceIdentityHelper.GenerateDeviceId(8)}"
+                : DeviceIdentityHelper.StripProductPrefix(DeviceIdentityHelper.ProductPrefixes.DonateScreen, networkOptions.DeviceId.Trim());
+            LocalDeviceId = rawLocalId;
+            var scopedLocalId = DeviceIdentityHelper.FormatScopedTerminalId(DeviceIdentityHelper.ProductPrefixes.DonateScreen, rawLocalId);
+
+            var mixOptions = MixP2PByteRpcDefaults.CreateOptions(
+                mqttHost: networkOptions.MqttHost,
+                mqttPort: networkOptions.MqttPort,
+                useTls: networkOptions.MqttUseTls,
+                mqttUsername: networkOptions.MqttUsername,
+                mqttPassword: networkOptions.MqttPassword,
+                accessCode: networkOptions.AccessCode,
+                dangerousAcceptAnyServerCertificate: networkOptions.MqttDangerousAcceptAnyServerCertificate,
+                stunServers: networkOptions.StunServers,
+                turnServers: networkOptions.TurnServers);
+
+            var node = new MixP2PNode(scopedLocalId, mixOptions);
+            await node.StartAsync(cancellationToken).ConfigureAwait(false);
+
+            _mixP2PNode = node;
+            _activeMixP2PConfigSignature = desiredSig;
+        }
 
         private async Task<bool> StartP2PAsync()
         {
-            if (!string.IsNullOrWhiteSpace(_options.P2PServerAddress))
+            await EnsureMixP2PNodeAsync(_options).ConfigureAwait(false);
+
+            if (!string.IsNullOrWhiteSpace(_options.TargetDeviceId))
             {
-                // 连入公共 P2P Relay 服务端
-                var peerClient = new PeerClient();
-                peerClient.RemoteAddress = P2PAddressHelper.ResolveServerMultiaddr(_options.P2PServerAddress, _options.ServerPeerId, _options.ServerSeed);
-                peerClient.Options.EnableRelay = _options.EnableRelay;
-                peerClient.Options.EnableDht = _options.EnableDht;
-                peerClient.Options.EnableMdns = _options.EnableMdns;
-                peerClient.Options.EnableQuic = _options.EnableQuic;
-
-                if (!string.IsNullOrWhiteSpace(_options.IdentitySeed))
+                var session = await ConnectToP2PSlaveAsync(_options.TargetDeviceId, _options.AccessCode).ConfigureAwait(false);
+                if (session == null && _options.AutoReconnect)
                 {
-                    peerClient.Options.IdentitySeed = P2PAddressHelper.ParseSeed(_options.IdentitySeed);
+                    StartP2PReconnectLoop(_options.TargetDeviceId!, _options.AccessCode);
                 }
-
-                _p2pClient = peerClient;
-                _addon!.BindClient(peerClient);
-
-                // 开启无限自动重连
-                peerClient.UseAutoReconnect(3000, 0);
-
-                peerClient.OnConnectedSuccessfully += (s, e) =>
-                {
-                    _initialConnectCts?.Cancel();
-
-                    // 发送 Master 角色注册握手包给 Relay Server
-                    var handshake = P2PRelayManager.CreateHandshakePacket("Master", peerClient.LocalPeerId, null);
-                    peerClient.Send(handshake);
-
-                    StartP2PSlaveWatcher(peerClient);
-                };
-
-                peerClient.OnDisconnected += (s, e) =>
-                {
-                    _p2pWatcherCts?.Cancel();
-                    HandleClientDisconnected(peerClient);
-                };
-
-                var result = await _p2pClient.ConnectAsync(new ConnectArgument { Timeout = 10000 }).ConfigureAwait(false);
-                if (!result.IsSuccess)
-                {
-                    StartInitialConnectLoop(_p2pClient);
-                }
-                else
-                {
-                    StartP2PSlaveWatcher(_p2pClient);
-                }
-                return true;
             }
-            else
-            {
-                // 本地开启 P2P 监听服务 (BootstrapServer)
-                _bootstrapServer = new BootstrapServer();
-                _bootstrapServer.Options.ListenAddress = _options.ListenHost;
-                _bootstrapServer.Options.TcpPort = _options.P2PPort > 0 ? _options.P2PPort : P2PAddressHelper.DefaultP2PPort;
-                _bootstrapServer.Options.EnableRelay = _options.EnableRelay;
-                _bootstrapServer.Options.EnableDht = _options.EnableDht;
-                _bootstrapServer.Options.EnableMdns = _options.EnableMdns;
-                _bootstrapServer.Options.EnableQuic = _options.EnableQuic;
 
-                if (!string.IsNullOrWhiteSpace(_options.IdentitySeed))
-                {
-                    _bootstrapServer.Options.IdentitySeed = P2PAddressHelper.ParseSeed(_options.IdentitySeed);
-                }
-
-                _bootstrapServer.PeerConnected += (s, e) =>
-                {
-                    _addon!.BindClient(e.Client);
-                    HandleClientConnected(e.Client);
-                };
-
-                _bootstrapServer.PeerDisconnected += (s, e) =>
-                {
-                    _addon!.UnbindClient(e.Client);
-                    HandleClientDisconnected(e.Client);
-                };
-
-                await _bootstrapServer.StartAsync().ConfigureAwait(false);
-                return true;
-            }
+            return true;
         }
 
-        private void StartInitialConnectLoop(PeerClient client)
+        /// <summary>
+        /// 主动通过设备号向目标 MixP2P Slave 节点发起连接并创建远程会话
+        /// </summary>
+        public async Task<SlaveSession?> ConnectToP2PSlaveAsync(
+            string targetDeviceId,
+            string? accessCode = null,
+            ScreenMasterOptions? updatedNetworkOptions = null,
+            CancellationToken cancellationToken = default)
+        {
+            if (string.IsNullOrWhiteSpace(targetDeviceId))
+            {
+                throw new ArgumentException("目标设备号不能为空。", nameof(targetDeviceId));
+            }
+
+            var effectiveOpts = updatedNetworkOptions ?? _options;
+            if (accessCode != null)
+            {
+                effectiveOpts.AccessCode = accessCode;
+            }
+            effectiveOpts.TargetDeviceId = targetDeviceId;
+
+            await EnsureMixP2PNodeAsync(effectiveOpts, cancellationToken).ConfigureAwait(false);
+
+            var rawTargetId = DeviceIdentityHelper.StripProductPrefix(DeviceIdentityHelper.ProductPrefixes.DonateScreen, targetDeviceId.Trim());
+            var scopedTargetId = DeviceIdentityHelper.FormatScopedTerminalId(DeviceIdentityHelper.ProductPrefixes.DonateScreen, rawTargetId);
+
+            var client = new MixP2PBytesClient(_mixP2PNode!, scopedTargetId, disconnectOnReconnecting: true, ownsP2PClient: true);
+            _addon!.BindClient(client);
+            _p2pClients[client] = rawTargetId;
+
+            client.OnDisconnected += (s, e) =>
+            {
+                _p2pClients.TryRemove(client, out _);
+                HandleClientDisconnected(client);
+                _ = Task.Run(() =>
+                {
+                    try { client.Dispose(); } catch { }
+                });
+            };
+
+            var timeoutMs = _mixP2PNode!.Options.HandshakeTimeoutMs;
+            var res = await client.ConnectAsync(new ConnectArgument { Timeout = timeoutMs, CancellationToken = cancellationToken }).ConfigureAwait(false);
+            if (res.IsSuccess && client.IsConnected)
+            {
+                _initialConnectCts?.Cancel();
+                await HandleClientConnectedCoreAsync(client).ConfigureAwait(false);
+                string sessionId = client.GetHashCode().ToString();
+                return _sessionManager.GetSession(sessionId);
+            }
+
+            _p2pClients.TryRemove(client, out _);
+            _addon.UnbindClient(client);
+            client.Dispose();
+            return null;
+        }
+
+        private void StartP2PReconnectLoop(string targetDeviceId, string? accessCode)
         {
             _initialConnectCts?.Cancel();
             _initialConnectCts = new CancellationTokenSource();
             var token = _initialConnectCts.Token;
 
-            Task.Run(async () =>
+            _ = Task.Run(async () =>
             {
-                while (!token.IsCancellationRequested && !_isDisposed && client != null && !client.IsConnected)
+                while (!token.IsCancellationRequested && !_isDisposed && IsRunning)
                 {
                     try
                     {
-                        await Task.Delay(3000, token).ConfigureAwait(false);
-                        if (token.IsCancellationRequested || _isDisposed || client == null || client.IsConnected) break;
-                        await client.ConnectAsync(new ConnectArgument { Timeout = 10000, CancellationToken = token }).ConfigureAwait(false);
+                        await Task.Delay(Math.Max(1000, _options.ReconnectIntervalMs), token).ConfigureAwait(false);
+                        if (token.IsCancellationRequested || _isDisposed || !IsRunning) break;
+
+                        if (_p2pClients.Values.Any(id => string.Equals(id, targetDeviceId, StringComparison.OrdinalIgnoreCase)))
+                        {
+                            break;
+                        }
+
+                        var session = await ConnectToP2PSlaveAsync(targetDeviceId, accessCode, null, token).ConfigureAwait(false);
+                        if (session != null)
+                        {
+                            break;
+                        }
                     }
                     catch (OperationCanceledException) { break; }
                     catch { }
@@ -207,50 +272,9 @@ namespace ApeFree.DonateScreen.Master
             }, token);
         }
 
-        private void StartP2PSlaveWatcher(PeerClient client)
-        {
-            _p2pWatcherCts?.Cancel();
-            _p2pWatcherCts = new CancellationTokenSource();
-            var token = _p2pWatcherCts.Token;
-
-            Task.Run(async () =>
-            {
-                while (!token.IsCancellationRequested && client.IsConnected && !_isDisposed)
-                {
-                    if (!_sessionManager.Sessions.Any())
-                    {
-                        try
-                        {
-                            var screenProxy = _addon?.QueryService<IScreenShareService>(nameof(ScreenShareService), client);
-                            if (screenProxy != null)
-                            {
-                                var regInfo = screenProxy.GetRegistrationInfo();
-                                if (regInfo != null)
-                                {
-                                    OnSlaveReportedRegistration(this, regInfo);
-                                    break;
-                                }
-                            }
-                        }
-                        catch { }
-                    }
-                    else
-                    {
-                        break;
-                    }
-
-                    try
-                    {
-                        await Task.Delay(400, token).ConfigureAwait(false);
-                    }
-                    catch (OperationCanceledException) { break; }
-                }
-            }, token);
-        }
-
         #endregion
 
-        #region 服务端监听 (Listen 模式)
+        #region 服务端监听 (TCP Listen 模式)
 
         private async Task<bool> StartListeningAsync()
         {
@@ -274,7 +298,7 @@ namespace ApeFree.DonateScreen.Master
 
         #endregion
 
-        #region 主动直连 (Connect 模式)
+        #region 主动直连 (TCP Connect 模式)
 
         private async Task<bool> StartConnectAsync()
         {
@@ -299,28 +323,11 @@ namespace ApeFree.DonateScreen.Master
         }
 
         /// <summary>
-        /// 主动向指定的目标 Slave 节点发起直连，并加入管理列表
+        /// 主动向指定的目标 Slave 节点发起 TCP 直连，并加入管理列表
         /// </summary>
         public async Task<SlaveSession?> ConnectToSlaveAsync(string host, int port)
         {
-            if (_terminal == null || _addon == null)
-            {
-                lock (_lock)
-                {
-                    if (_terminal == null || _addon == null)
-                    {
-                        _terminal = new RpcTerminal(new TerminalInfo { Name = _options.NodeName });
-                        _addon = new BytesRpcTerminalAddon(_terminal);
-
-                        if (_masterService == null)
-                        {
-                            _masterService = new MasterScreenService();
-                            _masterService.SlaveRegistered += OnSlaveReportedRegistration;
-                            _terminal.RegisterService(_masterService);
-                        }
-                    }
-                }
-            }
+            EnsureTerminalInitialized();
 
             var client = new TcpClient
             {
@@ -355,15 +362,22 @@ namespace ApeFree.DonateScreen.Master
 
         private void HandleClientConnected(BytesClient client)
         {
+            _ = HandleClientConnectedCoreAsync(client);
+        }
+
+        private async Task HandleClientConnectedCoreAsync(BytesClient client)
+        {
             string sessionId = client.GetHashCode().ToString();
             string remoteAddress;
+            string? knownRemoteDeviceId = null;
             if (client is TcpClient tcp)
             {
                 remoteAddress = $"{tcp.Host}:{tcp.Port}";
             }
-            else if (client is PeerClient peer)
+            else if (client is MixP2PBytesClient mixClient)
             {
-                remoteAddress = !string.IsNullOrWhiteSpace(peer.RemotePeerId) ? $"P2P:{peer.RemotePeerId}" : "P2P:Relay";
+                knownRemoteDeviceId = DeviceIdentityHelper.StripProductPrefix(DeviceIdentityHelper.ProductPrefixes.DonateScreen, mixClient.RemoteTerminalId);
+                remoteAddress = $"P2P:{knownRemoteDeviceId}";
             }
             else
             {
@@ -371,91 +385,81 @@ namespace ApeFree.DonateScreen.Master
             }
 
             var session = new SlaveSession(sessionId, client, remoteAddress);
+            if (!string.IsNullOrWhiteSpace(knownRemoteDeviceId))
+            {
+                session.Info.LocalDeviceId = knownRemoteDeviceId;
+            }
             _sessionManager.AddOrUpdate(session);
 
-            // 异步等待对端服务注册完成并获取透明 RPC 代理
-            Task.Run(async () =>
+            // 等待对端服务注册完成并获取透明 RPC 代理
+            await Task.Delay(50).ConfigureAwait(false);
+
+            try
             {
-                await Task.Delay(100);
-
-                try
+                if (_addon != null && client.IsConnected)
                 {
-                    if (_addon != null && client.IsConnected)
+                    var screenProxy = _addon.QueryService<IScreenShareService>(nameof(ScreenShareService), client);
+                    if (screenProxy != null)
                     {
-                        // 获取屏幕服务代理
-                        var screenProxy = _addon.QueryService<IScreenShareService>(nameof(ScreenShareService), client);
-                        if (screenProxy != null)
-                        {
-                            session.BindScreenService(screenProxy);
+                        session.BindScreenService(screenProxy);
 
-                            try
+                        try
+                        {
+                            var regInfo = screenProxy.GetRegistrationInfo();
+                            if (regInfo != null)
                             {
-                                var regInfo = screenProxy.GetRegistrationInfo();
-                                if (regInfo != null)
+                                if (string.IsNullOrWhiteSpace(regInfo.LocalDeviceId) && !string.IsNullOrWhiteSpace(knownRemoteDeviceId))
                                 {
-                                    session.Info = regInfo;
+                                    regInfo.LocalDeviceId = knownRemoteDeviceId;
                                 }
-                            }
-                            catch (Exception ex)
-                            {
-                                Console.WriteLine($"[Master Warning] GetRegistrationInfo: {ex.Message}");
+                                session.Info = regInfo;
                             }
                         }
-
-                        // 仅当分享模式为完全控制时，才获取输入控制服务代理
-                        if (session.Info.ShareMode == ScreenShareMode.FullControl)
+                        catch (Exception ex)
                         {
-                            try
-                            {
-                                var inputProxy = _addon.QueryService<IInputControlService>(nameof(InputControlService), client);
-                                session.InputService = inputProxy;
-                            }
-                            catch
-                            {
-                                session.InputService = null;
-                            }
+                            Console.WriteLine($"[Master Warning] GetRegistrationInfo: {ex.Message}");
                         }
-                        else
+                    }
+
+                    if (session.Info.ShareMode == ScreenShareMode.FullControl)
+                    {
+                        try
+                        {
+                            var inputProxy = _addon.QueryService<IInputControlService>(nameof(InputControlService), client);
+                            session.InputService = inputProxy;
+                        }
+                        catch
                         {
                             session.InputService = null;
                         }
-
-                        _sessionManager.AddOrUpdate(session);
                     }
-                }
-                catch (Exception ex)
-                {
-                    Console.WriteLine($"[Master Error] QueryService failed: {ex.Message}");
+                    else
+                    {
+                        session.InputService = null;
+                    }
+
                     _sessionManager.AddOrUpdate(session);
                 }
-            });
+            }
+            catch (Exception ex)
+            {
+                Console.WriteLine($"[Master Error] QueryService failed: {ex.Message}");
+                _sessionManager.AddOrUpdate(session);
+            }
         }
 
         private void OnSlaveReportedRegistration(object? sender, SlaveNodeRegistrationDto e)
         {
             if (e == null) return;
 
-            // 校验 TargetMasterPeerId 寻址安全性
-            if (!string.IsNullOrWhiteSpace(e.TargetMasterPeerId) && !string.IsNullOrWhiteSpace(LocalPeerId))
-            {
-                if (!string.Equals(e.TargetMasterPeerId.Trim(), LocalPeerId.Trim(), StringComparison.OrdinalIgnoreCase))
-                {
-                    Console.WriteLine($"[Master Security] 拒绝接入：Slave 目标 PeerId '{e.TargetMasterPeerId}' 与本机 '{LocalPeerId}' 不匹配。");
-                    return;
-                }
-            }
-
-            // 若在 P2P Relay 客户端模式下且尚未注册会话，立即创建会话
-            if (_p2pClient != null && _p2pClient.IsConnected && !_sessionManager.Sessions.Any())
-            {
-                HandleClientConnected(_p2pClient);
-            }
-
-            // 当 Slave 上线主动上报时，更新会话元数据
             foreach (var session in _sessionManager.Sessions)
             {
                 if (session.Info.SlaveId == e.SlaveId || session.Info.MachineName == e.MachineName || _sessionManager.Sessions.Count == 1)
                 {
+                    if (string.IsNullOrWhiteSpace(e.LocalDeviceId) && !string.IsNullOrWhiteSpace(session.Info.LocalDeviceId))
+                    {
+                        e.LocalDeviceId = session.Info.LocalDeviceId;
+                    }
                     session.Info = e;
                     if (e.ShareMode == ScreenShareMode.ViewOnly)
                     {
@@ -466,11 +470,14 @@ namespace ApeFree.DonateScreen.Master
                 }
             }
 
-            // 若尚未关联，则赋给最近加入的会话
             foreach (var session in _sessionManager.Sessions)
             {
                 if (string.IsNullOrEmpty(session.Info.Note) || session.Info.SlaveId == session.SessionId)
                 {
+                    if (string.IsNullOrWhiteSpace(e.LocalDeviceId) && !string.IsNullOrWhiteSpace(session.Info.LocalDeviceId))
+                    {
+                        e.LocalDeviceId = session.Info.LocalDeviceId;
+                    }
                     session.Info = e;
                     if (e.ShareMode == ScreenShareMode.ViewOnly)
                     {
@@ -484,8 +491,14 @@ namespace ApeFree.DonateScreen.Master
 
         private void HandleClientDisconnected(BytesClient client)
         {
+            try { _addon?.UnbindClient(client); } catch { }
             string sessionId = client.GetHashCode().ToString();
-            _sessionManager.Remove(sessionId);
+            var removed = _sessionManager.Remove(sessionId);
+            if (removed != null)
+            {
+                try { (removed.ScreenService as BytesJsonRpcProxy)?.Dispose(); } catch { }
+                try { (removed.InputService as BytesJsonRpcProxy)?.Dispose(); } catch { }
+            }
         }
 
         /// <summary>
@@ -495,16 +508,13 @@ namespace ApeFree.DonateScreen.Master
         {
             TcpServer? serverToClose = null;
             TcpClient? clientToClose = null;
-            BootstrapServer? bootstrapToClose = null;
-            PeerClient? peerToClose = null;
+            MixP2PNode? mixNodeToClose = null;
+            MixP2PBytesClient[] p2pClientsToClose;
 
             lock (_lock)
             {
                 _initialConnectCts?.Cancel();
                 _initialConnectCts = null;
-
-                _p2pWatcherCts?.Cancel();
-                _p2pWatcherCts = null;
 
                 if (_tcpServer != null)
                 {
@@ -518,16 +528,14 @@ namespace ApeFree.DonateScreen.Master
                     _tcpClient = null;
                 }
 
-                if (_bootstrapServer != null)
-                {
-                    bootstrapToClose = _bootstrapServer;
-                    _bootstrapServer = null;
-                }
+                p2pClientsToClose = _p2pClients.Keys.ToArray();
+                _p2pClients.Clear();
 
-                if (_p2pClient != null)
+                if (_mixP2PNode != null)
                 {
-                    peerToClose = _p2pClient;
-                    _p2pClient = null;
+                    mixNodeToClose = _mixP2PNode;
+                    _mixP2PNode = null;
+                    _activeMixP2PConfigSignature = null;
                 }
 
                 foreach (var kvp in _outboundClients)
@@ -583,15 +591,23 @@ namespace ApeFree.DonateScreen.Master
                 catch { }
             }
 
-            if (bootstrapToClose != null)
+            foreach (var p2pClient in p2pClientsToClose)
             {
-                try { bootstrapToClose.Dispose(); } catch { }
+                try
+                {
+                    if (p2pClient.IsConnected)
+                    {
+                        await p2pClient.DisconnectAsync(new DisconnectArgument(DisconnectionReasonCode.Active)).ConfigureAwait(false);
+                    }
+                }
+                catch { }
+                try { p2pClient.Dispose(); } catch { }
             }
 
-            if (peerToClose != null)
+            if (mixNodeToClose != null)
             {
-                try { peerToClose.Disconnect(); } catch { }
-                try { peerToClose.Dispose(); } catch { }
+                try { await mixNodeToClose.StopAsync().ConfigureAwait(false); } catch { }
+                try { mixNodeToClose.Dispose(); } catch { }
             }
         }
 

@@ -1,5 +1,5 @@
 using ApeFree.DonateScreen.Contracts;
-using ApeFree.DonateScreen.P2P;
+using ApeFree.MixP2P.Options;
 using System.Collections.Generic;
 
 namespace ApeFree.DonateScreen.Master
@@ -50,58 +50,63 @@ namespace ApeFree.DonateScreen.Master
         public int ReconnectIntervalMs { get; set; } = 3000;
 
         /// <summary>
-        /// 是否启用 P2P (Libp2p) 去中心化中继模式
+        /// 是否启用 MixP2P 设备号点对点连接模式
         /// </summary>
         public bool UseP2P { get; set; }
 
         /// <summary>
-        /// P2P 引导与中继服务端地址（若指定则作为客户端连入公网中继；若留空则作为本地 P2P 服务端监听）
+        /// 目标 Slave 节点的设备号（不含产品前缀；若在 MixP2P 模式下预设了目标设备号，StartAsync 将自动建链）
         /// </summary>
-        public string? P2PServerAddress { get; set; }
+        public string? TargetDeviceId { get; set; }
 
         /// <summary>
-        /// 本地 P2P 监听端口（默认 9832，当 P2PServerAddress 为空时使用）
+        /// 本机（Master）可选设备号（若留空则自动生成高熵临时 ID）
         /// </summary>
-        public int P2PPort { get; set; } = P2PAddressHelper.DefaultP2PPort;
+        public string? DeviceId { get; set; }
 
         /// <summary>
-        /// 本地节点的身份私钥种子（用于固定 Master 的 PeerId）
+        /// 配对接入密码（映射为 MixP2P PreSharedKey；留空或空白字符串表示无密模式）
         /// </summary>
-        public string? IdentitySeed { get; set; }
+        public string? AccessCode { get; set; }
 
         /// <summary>
-        /// P2P 服务端的 PeerId（可选）
+        /// MQTT 信令服务器地址（默认 "broker.emqx.io"）
         /// </summary>
-        public string? ServerPeerId { get; set; }
+        public string MqttHost { get; set; } = MqttSignalingOptions.DefaultBrokerHost;
 
         /// <summary>
-        /// P2P 服务端的凭据种子（可选）
+        /// MQTT 信令服务器端口（默认 1883）
         /// </summary>
-        public string? ServerSeed { get; set; }
+        public int MqttPort { get; set; } = MqttSignalingOptions.DefaultBrokerPort;
 
         /// <summary>
-        /// 是否启用 Relay 协议
+        /// MQTT 是否启用 TLS 加密传输
         /// </summary>
-        public bool EnableRelay { get; set; } = false;
+        public bool MqttUseTls { get; set; }
 
         /// <summary>
-        /// 是否启用 DHT 节点发现
+        /// MQTT 认证用户名（可选）
         /// </summary>
-        public bool EnableDht { get; set; } = true;
+        public string? MqttUsername { get; set; }
 
         /// <summary>
-        /// 是否启用 mDNS 局域网节点发现
+        /// MQTT 认证密码（可选）
         /// </summary>
-        public bool EnableMdns { get; set; } = true;
+        public string? MqttPassword { get; set; }
 
         /// <summary>
-        /// 是否启用 QUIC 传输
+        /// 是否接受任意服务端 TLS 证书（仅限受信任内网自签名证书场景）
         /// </summary>
-        public bool EnableQuic { get; set; } = false;
+        public bool MqttDangerousAcceptAnyServerCertificate { get; set; }
 
         /// <summary>
-        /// 引导节点 Multiaddr 列表
+        /// 可选的 STUN 服务器列表；为 null 时使用 MixP2P 默认公共 STUN 服务器
         /// </summary>
-        public List<string> BootstrapPeers { get; set; } = new List<string>();
+        public List<string>? StunServers { get; set; }
+
+        /// <summary>
+        /// TURN 中继服务器配置列表（复杂对称 NAT 环境下兜底使用）
+        /// </summary>
+        public List<TurnServerConfig> TurnServers { get; set; } = new List<TurnServerConfig>();
     }
 }

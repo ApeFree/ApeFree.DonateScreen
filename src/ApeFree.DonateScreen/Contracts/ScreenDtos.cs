@@ -309,13 +309,13 @@ namespace ApeFree.DonateScreen.Contracts
         public string Note { get; set; } = string.Empty;
 
         /// <summary>
-        /// 目标 Master 节点的 PeerId (仅在 P2P 模式下使用)
+        /// 目标节点的设备号 (仅在 MixP2P 模式下使用)
         /// </summary>
-        public string? TargetMasterPeerId { get; set; }
+        public string? TargetDeviceId { get; set; }
 
         /// <summary>
-        /// Slave 节点自身的 PeerId (仅在 P2P 模式下使用)
+        /// Slave 节点自身的设备号 (仅在 MixP2P 模式下使用)
         /// </summary>
-        public string? LocalPeerId { get; set; }
+        public string? LocalDeviceId { get; set; }
     }
 }

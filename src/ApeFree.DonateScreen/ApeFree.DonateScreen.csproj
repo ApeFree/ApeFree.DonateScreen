@@ -30,13 +30,29 @@
   </ItemGroup>
 
   <ItemGroup>
-    <PackageReference Include="ApeFree.ApeRpc.BytesIO" Version="0.0.3-alpha61009" />
-    <PackageReference Include="STTech.BytesIO.P2P" Version="3.3.0.1-alpha61010" />
     <PackageReference Include="ScreenCapture.NET" Version="3.0.0" />
     <PackageReference Include="ScreenCapture.NET.DX11" Version="3.0.0" />
     <PackageReference Include="TurboJpegWrapper" Version="1.5.2" />
     <PackageReference Include="FFmpeg.AutoGen" Version="9.0.1.1" />
     <PackageReference Include="FFmpeg.GPL" Version="20261025.1.0" />
+  </ItemGroup>
+
+  <ItemGroup Condition="Exists('..\..\..\ApeFree.ApeRpc\ApeFree.ApeRpc.BytesIO\ApeFree.ApeRpc.BytesIO.csproj')">
+    <ProjectReference Include="..\..\..\ApeFree.ApeRpc\ApeFree.ApeRpc.BytesIO\ApeFree.ApeRpc.BytesIO.csproj" />
+  </ItemGroup>
+
+  <ItemGroup Condition="!Exists('..\..\..\ApeFree.ApeRpc\ApeFree.ApeRpc.BytesIO\ApeFree.ApeRpc.BytesIO.csproj')">
+    <PackageReference Include="ApeFree.ApeRpc.BytesIO" Version="0.0.4-*" />
+  </ItemGroup>
+
+  <ItemGroup Condition="Exists('..\..\..\ApeFree.MixP2P\src\ApeFree.MixP2P.BytesIO\ApeFree.MixP2P.BytesIO.csproj')">
+    <ProjectReference Include="..\..\..\ApeFree.MixP2P\src\ApeFree.MixP2P\ApeFree.MixP2P.csproj" />
+    <ProjectReference Include="..\..\..\ApeFree.MixP2P\src\ApeFree.MixP2P.BytesIO\ApeFree.MixP2P.BytesIO.csproj" />
+  </ItemGroup>
+
+  <ItemGroup Condition="!Exists('..\..\..\ApeFree.MixP2P\src\ApeFree.MixP2P.BytesIO\ApeFree.MixP2P.BytesIO.csproj')">
+    <PackageReference Include="ApeFree.MixP2P" Version="0.0.1-*" />
+    <PackageReference Include="ApeFree.MixP2P.BytesIO" Version="0.0.1-*" />
   </ItemGroup>
 
 </Project>
