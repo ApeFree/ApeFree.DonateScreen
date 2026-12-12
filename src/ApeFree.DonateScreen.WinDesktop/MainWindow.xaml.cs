@@ -16,24 +16,14 @@ namespace ApeFree.DonateScreen.WinDesktop
             await ViewModel.ToggleListenAsync();
         }
 
-        private void OnCopyPeerIdClicked(object sender, RoutedEventArgs e)
+        private async void OnConnectP2PSlaveClicked(object sender, RoutedEventArgs e)
         {
-            ViewModel.CopyMasterPeerId();
+            await ViewModel.ConnectP2PSlaveAsync();
         }
 
         private async void OnConnectToSlaveClicked(object sender, RoutedEventArgs e)
         {
             await ViewModel.ConnectToSlaveAsync();
-        }
-
-        private async void OnToggleRelayServerClicked(object sender, RoutedEventArgs e)
-        {
-            await ViewModel.RelayViewModel.ToggleServerAsync();
-        }
-
-        private void OnClearRelayLogsClicked(object sender, RoutedEventArgs e)
-        {
-            ViewModel.RelayViewModel.ClearLogs();
         }
 
         private void OnControlSlaveClicked(object sender, RoutedEventArgs e)

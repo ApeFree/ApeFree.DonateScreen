@@ -25,9 +25,16 @@
   </ItemGroup>
 
   <ItemGroup>
-    <PackageReference Include="ApeFree.ApeRpc.BytesIO" Version="0.0.3-alpha61009" />
     <PackageReference Include="FFmpeg.AutoGen" Version="9.0.1.1" />
     <PackageReference Include="FFmpeg.GPL" Version="20261025.1.0" />
+  </ItemGroup>
+
+  <ItemGroup Condition="Exists('..\..\..\ApeFree.ApeRpc\ApeFree.ApeRpc.BytesIO\ApeFree.ApeRpc.BytesIO.csproj')">
+    <ProjectReference Include="..\..\..\ApeFree.ApeRpc\ApeFree.ApeRpc.BytesIO\ApeFree.ApeRpc.BytesIO.csproj" />
+  </ItemGroup>
+
+  <ItemGroup Condition="!Exists('..\..\..\ApeFree.ApeRpc\ApeFree.ApeRpc.BytesIO\ApeFree.ApeRpc.BytesIO.csproj')">
+    <PackageReference Include="ApeFree.ApeRpc.BytesIO" Version="0.0.4-*" />
   </ItemGroup>
 
 </Project>
