@@ -1,9 +1,12 @@
 using ApeFree.DonateScreen.Contracts;
 using ApeFree.DonateScreen.Slave;
+using ApeFree.MixP2P.BytesIO;
+using ApeFree.MixP2P.Options;
 using System;
 using System.ComponentModel;
 using System.Runtime.CompilerServices;
 using System.Threading.Tasks;
+using System.Windows;
 using System.Windows.Threading;
 
 namespace ApeFree.DonateScreen.WinSlaveDesktop.ViewModels
@@ -15,9 +18,15 @@ namespace ApeFree.DonateScreen.WinSlaveDesktop.ViewModels
 
         private bool _isP2PMode = true;
         private bool _isTcpMode = false;
-        private string _p2pServerAddress = "127.0.0.1:9832";
-        private string _targetMasterPeerId = string.Empty;
-        private string _identitySeed = string.Empty;
+        private string _localDeviceId = string.Empty;
+        private string _accessCode = string.Empty;
+        private string _mqttHost = MqttSignalingOptions.DefaultBrokerHost;
+        private int _mqttPort = MqttSignalingOptions.DefaultBrokerPort;
+        private bool _mqttUseTls;
+        private string _mqttUsername = string.Empty;
+        private string _mqttPassword = string.Empty;
+        private bool _mqttDangerousAcceptAnyServerCertificate;
+        private string _turnServerSpec = string.Empty;
 
         private string _masterHost = "127.0.0.1";
         private int _masterPort = 9822;
@@ -67,22 +76,58 @@ namespace ApeFree.DonateScreen.WinSlaveDesktop.ViewModels
             }
         }
 
-        public string P2PServerAddress
+        public string LocalDeviceId
         {
-            get => _p2pServerAddress;
-            set { _p2pServerAddress = value; OnPropertyChanged(); }
+            get => _localDeviceId;
+            set { _localDeviceId = value; OnPropertyChanged(); }
         }
 
-        public string TargetMasterPeerId
+        public string AccessCode
         {
-            get => _targetMasterPeerId;
-            set { _targetMasterPeerId = value; OnPropertyChanged(); }
+            get => _accessCode;
+            set { _accessCode = value; OnPropertyChanged(); }
         }
 
-        public string IdentitySeed
+        public string MqttHost
         {
-            get => _identitySeed;
-            set { _identitySeed = value; OnPropertyChanged(); }
+            get => _mqttHost;
+            set { _mqttHost = value; OnPropertyChanged(); }
+        }
+
+        public int MqttPort
+        {
+            get => _mqttPort;
+            set { _mqttPort = value; OnPropertyChanged(); }
+        }
+
+        public bool MqttUseTls
+        {
+            get => _mqttUseTls;
+            set { _mqttUseTls = value; OnPropertyChanged(); }
+        }
+
+        public string MqttUsername
+        {
+            get => _mqttUsername;
+            set { _mqttUsername = value; OnPropertyChanged(); }
+        }
+
+        public string MqttPassword
+        {
+            get => _mqttPassword;
+            set { _mqttPassword = value; OnPropertyChanged(); }
+        }
+
+        public bool MqttDangerousAcceptAnyServerCertificate
+        {
+            get => _mqttDangerousAcceptAnyServerCertificate;
+            set { _mqttDangerousAcceptAnyServerCertificate = value; OnPropertyChanged(); }
+        }
+
+        public string TurnServerSpec
+        {
+            get => _turnServerSpec;
+            set { _turnServerSpec = value; OnPropertyChanged(); }
         }
 
         public bool IsConnectMode
@@ -280,7 +325,11 @@ namespace ApeFree.DonateScreen.WinSlaveDesktop.ViewModels
             {
                 if (IsConnected)
                 {
-                    return (IsTcpMode && IsListenMode) ? "停止监听" : "断开分享";
+                    return (IsP2PMode || (IsTcpMode && IsListenMode)) ? "停止监听" : "断开分享";
+                }
+                if (IsP2PMode)
+                {
+                    return "开启设备号监听 (MixP2P)";
                 }
                 return (IsTcpMode && IsListenMode) ? "启动受控服务 (Listen)" : "开始分享 (Connect)";
             }
@@ -288,6 +337,10 @@ namespace ApeFree.DonateScreen.WinSlaveDesktop.ViewModels
 
         public SlaveShareViewModel()
         {
+            var identity = DeviceIdentityHelper.LoadOrCreate("DonateScreen");
+            _localDeviceId = identity.DeviceId;
+            _accessCode = identity.AccessCode;
+
             _timer = new DispatcherTimer
             {
                 Interval = TimeSpan.FromSeconds(1)
@@ -296,9 +349,30 @@ namespace ApeFree.DonateScreen.WinSlaveDesktop.ViewModels
             _timer.Start();
         }
 
+        public void CopyDeviceId()
+        {
+            if (!string.IsNullOrWhiteSpace(LocalDeviceId))
+            {
+                Clipboard.SetText(LocalDeviceId);
+                MessageBox.Show($"本机设备号已复制到剪贴板：\n{LocalDeviceId}", "复制成功", MessageBoxButton.OK, MessageBoxImage.Information);
+            }
+        }
+
+        public void RegenerateIdentity()
+        {
+            LocalDeviceId = DeviceIdentityHelper.GenerateDeviceId();
+            AccessCode = DeviceIdentityHelper.GenerateAccessCode();
+            DeviceIdentityHelper.Save("DonateScreen", new DeviceIdentityRecord
+            {
+                DeviceId = LocalDeviceId,
+                AccessCode = AccessCode
+            });
+            StatusText = $"已生成新设备号: {LocalDeviceId}";
+        }
+
         public async Task ToggleConnectAsync()
         {
-            if (IsConnected)
+            if (IsConnected || (_slaveNode != null && (_slaveNode.IsListening || _slaveNode.IsConnected)))
             {
                 await StopAsync();
             }
@@ -310,15 +384,26 @@ namespace ApeFree.DonateScreen.WinSlaveDesktop.ViewModels
 
         public async Task StartAsync()
         {
-            if (IsP2PMode && string.IsNullOrWhiteSpace(TargetMasterPeerId))
-            {
-                StatusText = "错误：P2P 模式必须输入目标 Master PeerId";
-                return;
-            }
-
             if (IsP2PMode)
             {
-                StatusText = "正在通过 P2P 连接 Master...";
+                var stripped = DeviceIdentityHelper.StripProductPrefix(
+                    DeviceIdentityHelper.ProductPrefixes.DonateScreen,
+                    LocalDeviceId?.Trim());
+
+                if (!DeviceIdentityHelper.TryValidateDeviceId(stripped, out var err))
+                {
+                    StatusText = $"错误：设备号不合法 - {err}";
+                    return;
+                }
+
+                LocalDeviceId = stripped;
+                DeviceIdentityHelper.Save("DonateScreen", new DeviceIdentityRecord
+                {
+                    DeviceId = stripped,
+                    AccessCode = AccessCode?.Trim() ?? string.Empty
+                });
+
+                StatusText = $"正在接入 MQTT 信令并监听设备号 [{stripped}]...";
             }
             else
             {
@@ -328,9 +413,14 @@ namespace ApeFree.DonateScreen.WinSlaveDesktop.ViewModels
             var options = new ScreenSlaveOptions
             {
                 UseP2P = IsP2PMode,
-                P2PServerAddress = IsP2PMode ? P2PServerAddress.Trim() : null,
-                TargetMasterPeerId = IsP2PMode ? TargetMasterPeerId.Trim() : null,
-                IdentitySeed = !string.IsNullOrWhiteSpace(IdentitySeed) ? IdentitySeed.Trim() : null,
+                DeviceId = IsP2PMode ? LocalDeviceId.Trim() : null,
+                AccessCode = IsP2PMode ? (AccessCode?.Trim() ?? string.Empty) : null,
+                MqttHost = string.IsNullOrWhiteSpace(MqttHost) ? MqttSignalingOptions.DefaultBrokerHost : MqttHost.Trim(),
+                MqttPort = MqttPort > 0 ? MqttPort : MqttSignalingOptions.DefaultBrokerPort,
+                MqttUseTls = MqttUseTls,
+                MqttUsername = string.IsNullOrWhiteSpace(MqttUsername) ? null : MqttUsername.Trim(),
+                MqttPassword = string.IsNullOrEmpty(MqttPassword) ? null : MqttPassword,
+                MqttDangerousAcceptAnyServerCertificate = MqttDangerousAcceptAnyServerCertificate,
                 TransportMode = IsListenMode ? NetworkTransportMode.Listen : NetworkTransportMode.Connect,
                 MasterHost = MasterHost.Trim(),
                 MasterPort = MasterPort,
@@ -349,15 +439,36 @@ namespace ApeFree.DonateScreen.WinSlaveDesktop.ViewModels
                 AutoReconnect = true
             };
 
+            if (MixP2PByteRpcDefaults.TryParseTurnServer(TurnServerSpec, out var turnCfg) && turnCfg != null)
+            {
+                options.TurnServers.Add(turnCfg);
+            }
+
             _slaveNode = new ScreenSlaveNode(options);
             _slaveNode.ConnectionStatusChanged += (s, connected) =>
             {
-                System.Windows.Application.Current?.Dispatcher.InvokeAsync(() =>
+                Application.Current?.Dispatcher.InvokeAsync(() =>
                 {
-                    IsConnected = connected;
-                    if (IsTcpMode && IsListenMode)
+                    bool serviceUp = _slaveNode != null && (_slaveNode.IsListening || _slaveNode.IsConnected);
+                    IsConnected = serviceUp;
+                    if (IsP2PMode)
                     {
-                        StatusText = _slaveNode.ConnectedMasterCount > 0
+                        if (_slaveNode != null && _slaveNode.ConnectedMasterCount > 0)
+                        {
+                            StatusText = $"MixP2P 受控中 (当前接入 {_slaveNode.ConnectedMasterCount} 个 Master)";
+                        }
+                        else if (_slaveNode != null && _slaveNode.IsP2PListening)
+                        {
+                            StatusText = $"MixP2P 设备号 [{LocalDeviceId}] 监听就绪，等待 Master 连入...";
+                        }
+                        else
+                        {
+                            StatusText = "MixP2P 监听已停止";
+                        }
+                    }
+                    else if (IsTcpMode && IsListenMode)
+                    {
+                        StatusText = _slaveNode != null && _slaveNode.ConnectedMasterCount > 0
                             ? $"受控中 (当前接入 {_slaveNode.ConnectedMasterCount} 个 Master)"
                             : $"监听就绪 (端口 {ListenPort}，等待 Master 连入...)";
                     }
@@ -369,12 +480,12 @@ namespace ApeFree.DonateScreen.WinSlaveDesktop.ViewModels
             };
 
             bool success = await _slaveNode.StartAsync();
-            IsConnected = success;
+            IsConnected = success || (_slaveNode.IsListening || _slaveNode.IsConnected);
             if (success)
             {
                 if (IsP2PMode)
                 {
-                    StatusText = $"已通过 P2P 成功接入 Master ({TargetMasterPeerId[..Math.Min(8, TargetMasterPeerId.Length)]}...)";
+                    StatusText = $"MixP2P 设备号 [{_slaveNode.LocalDeviceId}] 监听就绪，等待主控端连入...";
                 }
                 else if (IsListenMode)
                 {
@@ -390,7 +501,7 @@ namespace ApeFree.DonateScreen.WinSlaveDesktop.ViewModels
             {
                 if (IsP2PMode)
                 {
-                    StatusText = "连接建立中，后台持续尝试中...";
+                    StatusText = "MixP2P 启动失败，请检查设备号或 MQTT 服务器网络配置";
                 }
                 else if (IsListenMode)
                 {
@@ -408,17 +519,17 @@ namespace ApeFree.DonateScreen.WinSlaveDesktop.ViewModels
             StatusText = "正在断开分享...";
             if (_slaveNode != null)
             {
-                await Task.Run(() =>
-                {
-                    _slaveNode.Stop();
-                    _slaveNode.Dispose();
-                }).ConfigureAwait(false);
+                await _slaveNode.StopAsync().ConfigureAwait(false);
+                _slaveNode.Dispose();
                 _slaveNode = null;
             }
-            IsConnected = false;
-            StatusText = "已断开分享";
-            CurrentFps = 0;
-            CurrentBitrate = "0 KB/s";
+            Application.Current?.Dispatcher.Invoke(() =>
+            {
+                IsConnected = false;
+                StatusText = "已断开分享";
+                CurrentFps = 0;
+                CurrentBitrate = "0 KB/s";
+            });
         }
 
         public void Stop()
@@ -459,13 +570,19 @@ namespace ApeFree.DonateScreen.WinSlaveDesktop.ViewModels
 
         private void UpdateLiveStats()
         {
-            if (_slaveNode?.ScreenService != null && IsConnected)
+            if (_slaveNode?.ScreenService != null && (_slaveNode.IsListening || _slaveNode.IsConnected))
             {
                 CurrentFps = _slaveNode.ScreenService.CurrentFps;
                 CurrentBitrate = $"{_slaveNode.ScreenService.CurrentBitrateKbps:F1} KB/s";
                 EngineName = _slaveNode.ScreenService.EngineName;
 
-                if (IsTcpMode && IsListenMode)
+                if (IsP2PMode)
+                {
+                    StatusText = _slaveNode.ConnectedMasterCount > 0
+                        ? $"MixP2P 受控中 (当前接入 {_slaveNode.ConnectedMasterCount} 个 Master 客户端)"
+                        : $"MixP2P 设备号 [{LocalDeviceId}] 监听就绪 (等待 Master 接入...)";
+                }
+                else if (IsTcpMode && IsListenMode)
                 {
                     StatusText = _slaveNode.ConnectedMasterCount > 0
                         ? $"受控中 (当前接入 {_slaveNode.ConnectedMasterCount} 个 Master 客户端)"

@@ -19,5 +19,15 @@ namespace ApeFree.DonateScreen.WinSlaveDesktop.Views
         {
             ViewModel.EmergencyCutoff();
         }
+
+        private void OnCopyDeviceIdClicked(object sender, RoutedEventArgs e)
+        {
+            ViewModel.CopyDeviceId();
+        }
+
+        private void OnRegenerateIdentityClicked(object sender, RoutedEventArgs e)
+        {
+            ViewModel.RegenerateIdentity();
+        }
     }
 }
